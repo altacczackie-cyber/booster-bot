@@ -317,6 +317,58 @@ test('db read rejects missing, invalid, non-owner and server-channel inputs with
   assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), before);
 });
 
+test('db read local imports a replied-to PostgreSQL backup only after validation and safety delivery', async t => {
+  const f = fixture();
+  const before = fs.readFileSync(process.env.CONFIG_PATH, 'utf8');
+  const base = { guilds: { [guildId]: { custom: 'kept' } }, afk: { test: { at: 5, reason: 'away' } } };
+  const event = { id: 'pending-1', channelId: '123', content: 'Level up' };
+  const history = { id: '20', guild_id: guildId, user_id: owner, delta: '700', total: '700',
+    at: '2026-01-02 03:04:05.123456+00', source: 'test', undo_of: null };
+  const data = { ...base, guilds: { [guildId]: { custom: 'kept', xp: { [owner]: { total: 700, last: 42 } },
+    pendingLevelAnnouncements: [event] } }, xpLedger: [history] };
+  const backup = { schemaVersion: 2, data: structuredClone(data), postgresSnapshot: { version: 1, jsonColumns: 'text',
+    tables: { xx_bot_state: [{ id: 1, data: JSON.stringify(base), revision: '2' }], xx_pre_rows_backup: [],
+      member_xp: [{ guild_id: guildId, user_id: owner, total: '700', last_award_at: '42', extra: '{}' }],
+      booster_state: [], booster_member: [], booster_kick_audit: [], xp_ledger: [history],
+      level_announcement_outbox: [{ ordinal: '1', guild_id: guildId, id: event.id, payload: JSON.stringify(event), retry_at: '123' }] },
+    sequences: { xp_ledger: { last_value: '20', is_called: true } } } };
+  const { gzipSync } = require('node:zlib');
+  t.mock.method(global, 'fetch', async () => new Response(gzipSync(JSON.stringify(backup))));
+  const source = { attachments: new Collection([['file', { name: 'xx-db.json.gz',
+    url: 'https://cdn.discordapp.com/attachments/1/2/xx-db.json.gz' }]]) };
+  const dm = { ...f.message, guild: null, reference: { messageId: '1' }, fetchReference: async () => source };
+
+  await dispatch({ ...dm, content: ',db read' });
+  assert.match(f.replies.at(-1).content, /db read local.*No data was changed/);
+  assert.equal(f.dms.length, 0);
+
+  backup.data.guilds[guildId].xp[owner].total++;
+  await dispatch({ ...dm, content: ',db read local' });
+  assert.match(f.replies.at(-1).content, /do not match.*No data was changed/);
+  assert.equal(f.dms.length, 0);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), before);
+  backup.data.guilds[guildId].xp[owner].total--;
+
+  const send = f.message.author.send;
+  f.message.author.send = async () => { throw new Error('closed DMs'); };
+  await dispatch({ ...dm, content: ',db read local' });
+  assert.match(f.replies.at(-1).content, /Couldn't send the safety backup/);
+  assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), before);
+
+  f.message.author.send = async payload => {
+    assert.equal(fs.readFileSync(process.env.CONFIG_PATH, 'utf8'), before);
+    return send(payload);
+  };
+  await dispatch({ ...dm, content: ',db read local' });
+  assert.match(f.replies.at(-1).content, /Local JSON database replaced.*Restored 1 XP records/);
+  assert.equal(f.dms.length, 1);
+  const previous = JSON.parse(f.dms[0].files[0].attachment).data;
+  assert.deepEqual(previous.guilds[guildId].xp, JSON.parse(before).guilds[guildId].xp);
+  assert.deepEqual(previous.afk, JSON.parse(before).afk);
+  assert.deepEqual(JSON.parse(fs.readFileSync(process.env.CONFIG_PATH, 'utf8')), data);
+  assert.equal(G(guildId).xp[owner].total, 700);
+});
+
 test('inspection reports XP under its original server ID without remapping it', async t => {
   const f = fixture();
   const before = fs.readFileSync(process.env.CONFIG_PATH, 'utf8');
