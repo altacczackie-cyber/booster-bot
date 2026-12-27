@@ -78,6 +78,9 @@ Client.prototype.login = async function() {
     assert.equal(exported.data.guilds[gid].pendingLevelAnnouncements, undefined);
     assert.equal(exported.data.guilds[gid].xp[uid].syncedRewardLevel, undefined);
     assert.equal(exported.data.guilds[gid].xp[uid].total, 200);
+    attachedBackup = exported;
+    assert.match(await dbCommand(',db read local', message.attachments), /This bot uses PostgreSQL.*No data was changed/);
+    assert.equal(backupMessages.length, 0);
 
     // Older exports represented these defaults in the JSON half only.
     attachedBackup = structuredClone(exported);

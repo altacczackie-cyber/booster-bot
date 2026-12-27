@@ -1392,6 +1392,7 @@ async function ownerHelp(m, prefix) {
     `• \`${prefix}db export\` — receive a complete backup in DM.`,
     `• \`${prefix}db inspect\` — inspect the live database or an attached backup.`,
     `• \`${prefix}db read\` — replace bot data from a backup attached in DM.`,
+    `• \`${prefix}db read local\` — import bot data from a PostgreSQL backup into local JSON storage.`,
   ].join("\n"), allowedMentions: { parse: [], repliedUser: false } };
   if (!m.guild) return say(m, payload.content);
   try { await m.author.send(payload); }
@@ -2952,13 +2953,18 @@ function matchingSnapshot(state, snapshot) {
   return require("node:util").isDeepStrictEqual(logical, physical);
 }
 
-async function restoreDatabase(message, state, extras, allow) {
+async function restoreDatabase(message, state, extras, allow, { localImport, prefix }) {
   if (draining) throw new DatabaseRestoreError("The bot is already stopping or restoring.");
   if (Object.keys(state.guilds).some(id => !/^\d{1,20}$/.test(id)))
     throw new DatabaseRestoreError("The backup contains an invalid server ID. No data was changed.");
-  if (Object.hasOwn(extras, "postgresSnapshot")) {
-    if (!postgres)
-      throw new DatabaseRestoreError("This backup requires PostgreSQL storage. No data was changed.");
+  const hasSnapshot = Object.hasOwn(extras, "postgresSnapshot");
+  if (localImport && postgres)
+    throw new DatabaseRestoreError(`This bot uses PostgreSQL. Use \`${prefix}db read\` for a full restore. No data was changed.`);
+  if (localImport && !hasSnapshot)
+    throw new DatabaseRestoreError(`This backup has no PostgreSQL snapshot. Use \`${prefix}db read\` for a regular restore. No data was changed.`);
+  if (hasSnapshot) {
+    if (!postgres && !localImport)
+      throw new DatabaseRestoreError(`A full restore requires PostgreSQL. To replace the local JSON database with the bot data only, reply to the same backup with \`${prefix}db read local\`. PostgreSQL tables and metadata will not be imported. No data was changed.`);
     if (!matchingSnapshot(state, extras.postgresSnapshot))
       throw new DatabaseRestoreError("The backup's logical data and PostgreSQL snapshot do not match. No data was changed.");
   }
@@ -3043,15 +3049,16 @@ def("db", null, async (m, args, prefix) => {
   if (!isBotOwner(m.author.id,app) && !isBotOwner(m.author.id,await resolveOwnerApplication(app)))
     return say(m, "Only the bot owner can use this command.");
   const action = args[0]?.toLowerCase();
-  if (args.length !== 1 || !["export", "read", "inspect"].includes(action)) {
-    return say(m, `Use \`${prefix}db export\`, \`${prefix}db inspect\` or \`${prefix}db read\` with a backup in DM.`);
+  const localImport = action === "read" && args.length === 2 && args[1].toLowerCase() === "local";
+  if (!localImport && (args.length !== 1 || !["export", "read", "inspect"].includes(action))) {
+    return say(m, `Use \`${prefix}db export\`, \`${prefix}db inspect\`, \`${prefix}db read\` or \`${prefix}db read local\`.`);
   }
   const allow = { parse: [], repliedUser: false };
   let state = db, extras = {};
   const attached = action !== "export" && Boolean(m.attachments?.size || m.reference?.messageId);
   if (action === "read" && !attached) return say(m, "Attach the backup in DM to replace the bot database.");
   if (attached) {
-    if (m.guild) return say(m, `Upload the backup and run \`${prefix}db ${action}\` in a DM with the bot; backups can contain private data from multiple servers.`);
+    if (m.guild) return say(m, `Upload the backup and run \`${prefix}db ${action}${localImport ? " local" : ""}\` in a DM with the bot; backups can contain private data from multiple servers.`);
     try {
       const source = m.attachments?.size ? m : await m.fetchReference();
       const files = m.attachments?.size ? [...source.attachments.values()] : await referencedBackupFiles(m, source);
@@ -3063,8 +3070,9 @@ def("db", null, async (m, args, prefix) => {
   }
   if (action === "read") {
     try {
-      const summary = await restoreDatabase(m, state, extras, allow);
+      const summary = await restoreDatabase(m, state, extras, allow, { localImport, prefix });
       const count = summary.reduce((sum, guild) => sum + guild.records, 0);
+      if (localImport) return say(m, `Local JSON database replaced. The previous database backup was sent above. Restored ${count} XP records across ${summary.length} servers. Keep the original backup for a full PostgreSQL restore.`);
       return say(m, `Database replaced. The previous database backup was sent above. Restored ${count} XP records across ${summary.length} servers. Use \`${prefix}db inspect\` to see server IDs and XP counts.`);
     } catch (e) {
       console.error("[db restore]", e.code || e.name);
