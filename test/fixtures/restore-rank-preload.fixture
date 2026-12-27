@@ -12,7 +12,8 @@ async function waitFor(check) {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
 }
-global.fetch = async () => new Response(require('node:zlib').gzipSync(Buffer.from(JSON.stringify(input))));
+let attachedBackup = input;
+global.fetch = async () => new Response(require('node:zlib').gzipSync(Buffer.from(JSON.stringify(attachedBackup))));
 Client.prototype.destroy = async function() {};
 Client.prototype.login = async function() {
   const client = this, backupMessages = [], rankMessages = [], leaderboardRequests = [];
@@ -58,6 +59,43 @@ Client.prototype.login = async function() {
         },500);
       } catch(error){console.error(error);process.exit(1);}
     }};
-  client.emit('messageCreate',message);
+  async function dbCommand(content, attachments = new Collection()) {
+    let reply;
+    client.emit('messageCreate', { ...message, content, attachments, reply: async payload => { reply = payload.content; } });
+    await waitFor(() => reply);
+    return reply;
+  }
+  try {
+    // An export must use what is actually persisted, even if memory has
+    // defaults that have no corresponding PostgreSQL rows.
+    const live = req('./index').G(gid);
+    live.pendingLevelAnnouncements = [];
+    live.xp[uid].syncedRewardLevel = 0;
+    live.boosterState = { pending: {}, notifications: {}, audit: [] };
+    client.emit('messageCreate', { ...message, content: ',db export', attachments: new Collection() });
+    await waitFor(() => backupMessages.length > 0);
+    const exported = JSON.parse(backupMessages.shift().files[0].attachment);
+    assert.equal(exported.data.guilds[gid].pendingLevelAnnouncements, undefined);
+    assert.equal(exported.data.guilds[gid].xp[uid].syncedRewardLevel, undefined);
+    assert.equal(exported.data.guilds[gid].xp[uid].total, 200);
+
+    // Older exports represented these defaults in the JSON half only.
+    attachedBackup = structuredClone(exported);
+    const oldGuild = attachedBackup.data.guilds[gid];
+    oldGuild.pendingLevelAnnouncements = [];
+    Object.assign(oldGuild.boosterState, live.boosterState);
+    oldGuild.xp[uid].syncedRewardLevel = 0;
+    oldGuild.xp[uid].total = 201;
+    assert.match(await dbCommand(',db read', message.attachments), /do not match.*No data was changed/);
+    assert.equal(backupMessages.length, 0);
+    oldGuild.xp[uid].total = 200;
+    assert.match(await dbCommand(',db read', message.attachments), /Database replaced/);
+    assert.equal(backupMessages.length, 1);
+    attachedBackup = JSON.parse(backupMessages.shift().files[0].attachment);
+    assert.match(await dbCommand(',db read', message.attachments), /Database replaced/);
+    assert.equal(backupMessages.length, 1);
+    attachedBackup = input;
+    client.emit('messageCreate',message);
+  } catch (error) { console.error(error); process.exit(1); }
   return 'mock';
 };
