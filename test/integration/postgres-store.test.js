@@ -360,7 +360,7 @@ test('restore logical backup retains available state, XP history and queued anno
   assert.equal((await store.history('1', '2'))[0].id, '6');
 });
 
-test('restored XP is visible to rank and leaderboard in the same server', {
+test('PostgreSQL backup commands round trip and restored XP is visible to rank and leaderboard', {
   skip: !process.env.TEST_DATABASE_URL, timeout: 30000,
 }, async t => {
   const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
@@ -372,7 +372,7 @@ test('restored XP is visible to rank and leaderboard in the same server', {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-restore-rank-'));
   const seed = path.join(dir, 'seed.json');
   fs.writeFileSync(seed, JSON.stringify({ guilds: { '100000000000000011': {
-    xp: { '100000000000000019': { total: 200, last: 7 } }
+    xp: { '100000000000000019': { total: 200, last: 7 } }, boosterState: {}
   } }, afk: {} }));
   t.after(async () => {
     await admin.query('DROP SCHEMA ' + schema + ' CASCADE');

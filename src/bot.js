@@ -2905,14 +2905,11 @@ function restoredXpMatches(expected, actual) {
 
 async function currentDatabaseBackup() {
   if (!postgres) return { state: structuredClone(db), extras: {} };
+  await durable();
   return queueDb(async () => {
-    const logical = structuredClone(db), storage = await postgres.exportSnapshot();
-    logical.xpLedger = [...(logical.xpLedger || []), ...storage.tables.xp_ledger];
-    for (const { guild_id, payload } of storage.tables.level_announcement_outbox) {
-      const g = (logical.guilds[guild_id] ??= {});
-      (g.pendingLevelAnnouncements ??= []).push(typeof payload === "string" ? JSON.parse(payload) : payload);
-    }
-    return { state: logical, extras: { postgresSnapshot: { version: 1, jsonColumns: "text", ...storage } } };
+    // Derive both halves of the export from the same committed SQL snapshot.
+    const postgresSnapshot = { version: 1, jsonColumns: "text", ...await postgres.exportSnapshot() };
+    return { state: snapshotState(postgresSnapshot), extras: { postgresSnapshot } };
   });
 }
 
@@ -2926,10 +2923,31 @@ async function sendDatabaseBackup(author, state, extras, allow, requireReadable 
 }
 
 function matchingSnapshot(state, snapshot) {
-  const logical = structuredClone(state), physical = snapshotState(snapshot);
+  let physical;
+  try { physical = snapshotState(snapshot); }
+  catch { return false; }
+  const logical = structuredClone(state);
   for (const value of [logical, physical]) {
     value.xpLedger ??= [];
-    for (const guild of Object.values(value.guilds)) initializeGuild(guild);
+    for (const guild of Object.values(value.guilds)) {
+      initializeGuild(guild);
+      // Older exports used in-memory state, where defaults for normalized SQL
+      // rows can still be present even though hydration omits them.
+      if (Array.isArray(guild.pendingLevelAnnouncements) && !guild.pendingLevelAnnouncements.length)
+        delete guild.pendingLevelAnnouncements;
+      const booster = guild.boosterState;
+      if (recordObject(booster)) {
+        for (const key of ["pending", "notifications"]) {
+          if (recordObject(booster[key]) && !Object.keys(booster[key]).length) delete booster[key];
+        }
+        if (Array.isArray(booster.audit) && !booster.audit.length) delete booster.audit;
+      }
+      if (recordObject(guild.xp)) for (const row of Object.values(guild.xp)) {
+        if (!recordObject(row)) continue;
+        if (row.syncedRewardLevel === 0) delete row.syncedRewardLevel;
+        if (row.rewardRetry === null || row.rewardRetry === false) delete row.rewardRetry;
+      }
+    }
   }
   return require("node:util").isDeepStrictEqual(logical, physical);
 }
@@ -2938,8 +2956,12 @@ async function restoreDatabase(message, state, extras, allow) {
   if (draining) throw new DatabaseRestoreError("The bot is already stopping or restoring.");
   if (Object.keys(state.guilds).some(id => !/^\d{1,20}$/.test(id)))
     throw new DatabaseRestoreError("The backup contains an invalid server ID. No data was changed.");
-  if (extras.postgresSnapshot && (!postgres || !matchingSnapshot(state, extras.postgresSnapshot)))
-    throw new DatabaseRestoreError("The backup's logical data and PostgreSQL snapshot do not match, or the storage type is different. No data was changed.");
+  if (Object.hasOwn(extras, "postgresSnapshot")) {
+    if (!postgres)
+      throw new DatabaseRestoreError("This backup requires PostgreSQL storage. No data was changed.");
+    if (!matchingSnapshot(state, extras.postgresSnapshot))
+      throw new DatabaseRestoreError("The backup's logical data and PostgreSQL snapshot do not match. No data was changed.");
+  }
   draining = true;
   let committed = false, available = true;
   try {
@@ -2961,8 +2983,6 @@ async function restoreDatabase(message, state, extras, allow) {
     if (postgres && await postgres.hasUnmanagedTables())
       throw new DatabaseRestoreError("This database contains tables absent from the bot backup. No data was changed; use a complete PostgreSQL backup to restore the whole database.");
     const before = await currentDatabaseBackup();
-    if (before.extras.postgresSnapshot && !matchingSnapshot(before.state, before.extras.postgresSnapshot))
-      throw new DatabaseRestoreError("Current logical state and PostgreSQL snapshot differ; no data was changed. Retry after saving ongoing changes.");
     // A failed or partial DM delivery always prevents the restore.
     try { await sendDatabaseBackup(message.author, before.state, before.extras, allow, true); }
     catch (error) {
